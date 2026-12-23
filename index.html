@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Pigułki kontra Bakterie w Gardle</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#3b0a1e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<style>
+*{box-sizing:border-box;margin:0;padding:0;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;touch-action:none}
+html,body{height:100%;overflow:hidden;overscroll-behavior:none;background:#3b0a1e}
+body{position:fixed;inset:0;display:grid;grid:"hud" auto "stage" 1fr "pad" auto / 100%;font:900 16px "Comic Sans MS","Chalkboard SE",system-ui,sans-serif;color:#fff;
+padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+#hud{grid-area:hud;display:flex;align-items:center;gap:8px;padding:6px 8px}
+#score{font-size:20px;min-width:64px}
+#hp{flex:1;height:24px;border:3px solid #111;border-radius:12px;background:#541;overflow:hidden;position:relative}
+#bar{height:100%;width:100%;background:#5ee04a}
+#hp span{position:absolute;inset:0;text-align:center;font-size:13px;line-height:18px;text-shadow:0 1px 2px #000}
+button{font:inherit;color:#111;background:#ffd93b;border:3px solid #111;border-radius:14px;box-shadow:0 4px 0 #111;min-width:48px;min-height:44px;padding:4px 10px}
+button:active{transform:translateY(3px);box-shadow:0 1px 0 #111}
+#stage{grid-area:stage;position:relative;min-height:0;min-width:0}
+canvas{position:absolute;inset:0;width:100%;height:100%}
+#pad{grid-area:pad;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 14px 12px;font-size:14px}
+#fire{width:92px;height:92px;flex:none;border-radius:50%;background:#ff4d5e;color:#fff;font-size:18px;text-shadow:0 2px #000}
+#menu{position:absolute;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;text-align:center;padding:16px;background:#2a0515bb}
+#menu h1{font-size:clamp(24px,7vmin,44px);color:#ffd93b;-webkit-text-stroke:1.5px #111;text-shadow:0 5px #111}
+#menu button{font-size:24px;padding:10px 34px}
+@media (orientation:landscape) and (max-height:600px){
+ body{grid:"hud hud" auto "stage pad" 1fr / 1fr 124px}
+ #pad{flex-direction:column;justify-content:flex-end;text-align:center;font-size:12px}
+}
+</style>
+</head>
+<body>
+<div id="hud">
+ <div id="score">★ 0</div>
+ <div id="hp"><div id="bar"></div><span>Gardło</span></div>
+ <button id="mute" aria-label="Wycisz">🔊</button>
+ <button id="restart" aria-label="Restart">↻</button>
+</div>
+<div id="stage">
+ <canvas id="c"></canvas>
+ <div id="menu">
+  <h1 id="title">Pigułki kontra<br>Bakterie w Gardle</h1>
+  <p id="msg">Przeciągaj, aby celować. Stuknij w bakterię lub trzymaj STRZAŁ.</p>
+  <button id="play">GRAJ!</button>
+ </div>
+</div>
+<div id="pad"><p>Przeciągnij po gardle = celownik</p><button id="fire">STRZAŁ</button></div>
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('c'),g=cv.getContext('2d');
+const rnd=(a,b)=>a+Math.random()*(b-a), TAU=Math.PI*2;
+let W=1,H=1,F=1,aim={x:0,y:0};
+let germs=[],pills=[],bits=[],words=[],score=0,hp=100,playing=false,time=0,spawnT=0,cool=0,holding=false;
+
+/* ===== 3D: kamera w (0,0,0), patrzy w +Z ===== */
+const proj=p=>{const k=F/p.z;return{x:W/2+p.x*k,y:H/2+p.y*k,k}};
+const unproj=(sx,sy,z)=>({x:(sx-W/2)*z/F,y:(sy-H/2)*z/F,z});
+function resize(){
+ const r=cv.getBoundingClientRect(),d=Math.min(devicePixelRatio||1,2),ow=W,oh=H;
+ W=r.width;H=r.height;F=Math.min(W,H);
+ cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0);
+ aim={x:ow>1?aim.x/ow*W:W/2,y:oh>1?aim.y/oh*H:H/2};
+}
+new ResizeObserver(resize).observe($('stage'));
+
+/* ===== Dźwięk (Web Audio) ===== */
+let ac,master,noiseBuf,muted=false,step=0,nextNote=0;
+function initAudio(){
+ const AC=window.AudioContext||window.webkitAudioContext;
+ if(!AC)return;
+ if(!ac){
+  ac=new AC();master=ac.createGain();master.gain.value=muted?0:.5;master.connect(ac.destination);
+  noiseBuf=ac.createBuffer(1,ac.sampleRate*.3,ac.sampleRate);
+  const d=noiseBuf.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=rnd(-1,1);
+  setInterval(music,25);
+ }
+ ac.resume();
+}
+function env(src,t,dur,vol){
+ const v=ac.createGain();v.gain.setValueAtTime(vol,t);v.gain.exponentialRampToValueAtTime(.001,t+dur);
+ src.connect(v);v.connect(master);src.start(t);src.stop(t+dur);
+}
+function tone(f1,f2,dur,type,vol,t){
+ if(!ac)return;t=t||ac.currentTime;
+ const o=ac.createOscillator();o.type=type;
+ o.frequency.setValueAtTime(f1,t);o.frequency.exponentialRampToValueAtTime(f2,t+dur);
+ env(o,t,dur,vol);
+}
+function noise(dur,vol,t){if(!ac)return;const s=ac.createBufferSource();s.buffer=noiseBuf;env(s,t||ac.currentTime,dur,vol)}
+const MEL=[72,0,76,79,0,76,81,79, 77,0,74,77,0,73,74,71];
+const BASS=[48,55,48,55,53,60,43,50];
+const hz=n=>440*2**((n-69)/12);
+function music(){
+ if(!playing||ac.state!=='running'){nextNote=0;return}
+ if(nextNote<ac.currentTime)nextNote=ac.currentTime+.05;
+ while(nextNote<ac.currentTime+.12){
+  const i=step%16,m=MEL[i];
+  if(m)tone(hz(m),hz(m),.13,'square',.08,nextNote);
+  if(i%2==0)tone(hz(BASS[i/2]),hz(BASS[i/2]),.2,'triangle',.25,nextNote);
+  if(i%4==2)noise(.04,.08,nextNote);
+  nextNote+=.14;step++;
+ }
+}
+
+/* ===== Logika ===== */
+function reset(){
+ germs=[];pills=[];bits=[];words=[];score=0;hp=100;time=0;spawnT=.3;cool=0;holding=false;step=0;
+ aim={x:W/2,y:H/2};hud();
+}
+function start(){initAudio();reset();playing=true;$('menu').style.display='none'}
+function over(){
+ playing=false;holding=false;
+ tone(440,55,1.2,'sawtooth',.4);
+ $('title').textContent='Game Over!';$('msg').textContent='Bakterie górą. Twój wynik: '+score;
+ $('play').textContent='JESZCZE RAZ';$('menu').style.display='flex';
+}
+function hud(){
+ $('score').textContent='★ '+score;
+ $('bar').style.width=hp+'%';$('bar').style.background=hp>50?'#5ee04a':hp>25?'#ffa62b':'#ff3b4e';
+}
+function spawn(){
+ const big=time>15&&Math.random()<.18, ex=W/F*1.1, ey=H/F*1.1;
+ germs.push({x:rnd(-ex,ex)*.8,y:rnd(-ey,ey)*.65,z:12,r:big?.42:.28,hp:big?3:1,big,
+  v:(big?.8:1.1)+Math.min(time*.018,1.4),ph:rnd(0,9),face:Math.floor(rnd(0,3)),flash:0,
+  col:big?'#a65cff':['#7ddc3a','#31d6c4','#ffb22e'][Math.floor(rnd(0,3))]});
+}
+function shoot(){
+ if(!playing||cool>0)return;cool=.18;
+ let target=null;
+ for(const e of germs){        // wspomaganie celowania: najbliższa bakteria pod celownikiem
+  const s=proj(e);
+  if(Math.hypot(s.x-aim.x,s.y-aim.y)<e.r*s.k+18&&(!target||e.z<target.z))target=e;
+ }
+ pills.push({from:unproj(W/2,H-10,1.6),to:target||unproj(aim.x,aim.y,12),target,t:0,p:null,rot:0});
+ tone(700,180,.12,'sine',.35);
+}
+function burst(e,s){
+ for(let i=0;i<22;i++){const a=rnd(0,TAU),v=rnd(60,330);bits.push({x:s.x,y:s.y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,r:rnd(3,9),life:1,col:e.col})}
+ words.push({x:s.x,y:s.y,t:1,s:['PLASK!','BUM!','APSIK!','PYK!'][Math.floor(rnd(0,4))]});
+}
+function hit(e){
+ e.hp--;e.flash=.15;noise(.12,.5);tone(300,900,.09,'square',.2);
+ if(e.hp>0){e.z=Math.min(12,e.z+.8);return}
+ germs.splice(germs.indexOf(e),1);burst(e,proj(e));score+=e.big?50:10;hud();
+}
+function update(dt){
+ time+=dt;cool-=dt;
+ if(holding)shoot();
+ if((spawnT-=dt)<=0){spawn();spawnT=Math.max(.55,1.6-time*.015)}
+ for(const e of [...germs]){
+  e.z-=e.v*dt;e.flash-=dt;e.x+=Math.sin(time*2+e.ph)*.25*dt;e.y+=Math.cos(time*2.6+e.ph)*.2*dt;
+  if(e.z<=2.4){
+   germs.splice(germs.indexOf(e),1);hp=Math.max(0,hp-(e.big?25:12));hud();
+   const s=proj(e);words.push({x:s.x,y:s.y,t:1,s:'AUĆ!'});tone(160,60,.3,'sawtooth',.4);
+   if(hp<=0){over();return}
+  }
+ }
+ for(const p of [...pills]){
+  if(p.target&&!germs.includes(p.target))p.target=null;
+  p.t+=dt*(p.target?3.8:2);p.rot+=dt*14;
+  const t=Math.min(p.t,1),a=p.from,b=p.target||p.to;
+  p.p={x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,z:a.z+(b.z-a.z)*t};
+  const e=p.target?(t>=1&&p.target):germs.find(e=>Math.hypot(e.x-p.p.x,e.y-p.p.y,e.z-p.p.z)<e.r+.12);
+  if(e)hit(e);
+  if(e||t>=1)pills.splice(pills.indexOf(p),1);
+ }
+}
+function effects(dt){
+ for(const b of bits){b.x+=b.vx*dt;b.y+=b.vy*dt;b.vy+=500*dt;b.life-=dt*1.4}
+ for(const w of words){w.y-=50*dt;w.t-=dt*1.3}
+ bits=bits.filter(b=>b.life>0);words=words.filter(w=>w.t>0);
+}
+
+/* ===== Rysowanie komiksowe ===== */
+function blob(x,y,rx,ry,fill,lw=4){
+ g.beginPath();g.ellipse(x,y,Math.max(rx,0),Math.max(ry,0),0,0,TAU);g.fillStyle=fill;g.fill();
+ if(lw){g.lineWidth=lw;g.strokeStyle='#1b0710';g.stroke()}
+}
+function throat(t){
+ g.fillStyle='#8e1f3c';g.fillRect(0,0,W,H);
+ const cols=['#a92a48','#c23a55','#d94b62','#ec6272','#f97d7f','#ff9a85'];
+ cols.forEach((c,i)=>{const k=1-i*.13,w=1+Math.sin(t*1.5+i)*.02;blob(W/2,H/2,W*.75*k*w,H*.68*k*w,c,3)});
+ const glow=g.createRadialGradient(W/2,H/2,5,W/2,H/2,F*.45);
+ glow.addColorStop(0,'#3a0414');glow.addColorStop(.5,'#8a1c30aa');glow.addColorStop(1,'#ffb35c00');
+ g.fillStyle=glow;g.fillRect(0,0,W,H);
+ for(const s of [-1,1]){                       // migdałki
+  const x=W/2+s*F*.34,y=H*.55;blob(x,y,F*.1,F*.17,'#ff6f86');
+  blob(x-s*8,y-F*.05,F*.025,F*.02,'#ffe08a',2);blob(x+s*6,y+F*.05,F*.018,F*.018,'#ffe08a',2);
+ }
+ const sw=Math.sin(t*2)*F*.02;                // języczek
+ g.lineCap='round';
+ for(const [c,w] of [['#1b0710',F*.07+8],['#ff5c7a',F*.07]]){g.strokeStyle=c;g.lineWidth=w;g.beginPath();g.moveTo(W/2,0);g.quadraticCurveTo(W/2,H*.12,W/2+sw,H*.2);g.stroke()}
+ blob(W/2+sw,H*.21,F*.06,F*.07,'#ff5c7a');
+ blob(W/2,H*1.08,W*.55,H*.2,'#ff7b93',5);     // język
+ g.strokeStyle='#c9425f';g.lineWidth=5;g.beginPath();g.moveTo(W/2,H*.91);g.lineTo(W/2,H);g.stroke();
+ for(let i=0;i<8;i++){const x=W*(i+.5)/8,d=Math.abs(i-3.5);blob(x,-8+(3.5-d)*-2,W/17,12+d*5,'#fffbe8')}
+}
+function germ(e,t){
+ const s=proj(e),r=e.r*s.k*(1+Math.sin(t*7+e.ph)*.05);
+ g.save();g.translate(s.x,s.y);g.globalAlpha=Math.min(1,(12-e.z)/1.5+.2);
+ for(let i=0;i<9;i++){const a=i/9*TAU+Math.sin(t*3+e.ph)*.2;
+  g.strokeStyle='#1b0710';g.lineWidth=r*.16;g.beginPath();g.moveTo(0,0);g.lineTo(Math.cos(a)*r*1.3,Math.sin(a)*r*1.3);g.stroke();
+  blob(Math.cos(a)*r*1.3,Math.sin(a)*r*1.3,r*.13,r*.13,e.col,2)}
+ blob(0,0,r,r*.94,e.flash>0?'#fff':e.col,Math.max(2,r*.09));
+ g.save();g.clip();g.globalAlpha*=.3;blob(r*.35,r*.45,r,r*.8,'#000',0);g.restore();   // cel-shading
+ blob(-r*.45,-r*.55,r*.2,r*.11,'#ffffffaa',0);
+ for(const q of [-1,1]){
+  blob(q*r*.34,-r*.18,r*.26,r*.3,'#fff',2);blob(q*r*.3,-r*.14,r*.11,r*.11,'#111',0);
+  g.lineWidth=r*.11;g.strokeStyle='#1b0710';g.beginPath();g.moveTo(q*r*.62,-r*(e.face==2?.42:.6));g.lineTo(q*r*.12,-r*(e.face==2?.6:.4));g.stroke();
+ }
+ if(e.face==1){blob(0,r*.45,r*.3,r*.24,'#400',3);blob(0,r*.56,r*.17,r*.1,'#ff6b8a',0)}
+ else{g.fillStyle='#400';g.beginPath();g.arc(0,r*.3,r*.42,0,Math.PI);g.closePath();g.fill();g.stroke();
+  g.fillStyle='#fff';g.fillRect(-r*.22,r*.3,r*.16,r*.16);g.fillRect(r*.08,r*.3,r*.16,r*.16)}
+ if(e.big){g.fillStyle='#fff';g.font=`900 ${r*.35}px sans-serif`;g.textAlign='center';g.fillText('♥'.repeat(e.hp),0,-r*.65)}
+ g.restore();
+}
+function pill(p){
+ const s=proj(p.p),r=.09*s.k,dx=Math.cos(p.rot)*r,dy=Math.sin(p.rot)*r;
+ g.lineCap='round';
+ const seg=(x1,y1,x2,y2,c,w)=>{g.strokeStyle=c;g.lineWidth=w;g.beginPath();g.moveTo(s.x+x1,s.y+y1);g.lineTo(s.x+x2,s.y+y2);g.stroke()};
+ seg(-dx,-dy,dx,dy,'#1b0710',r*1.3+6);
+ seg(-dx,-dy,dx,dy,'#fff',r*1.3);
+ seg(dx*.3,dy*.3,dx,dy,'#2f8cff',r*1.3);
+}
+function draw(t){
+ throat(t);
+ [...germs.map(e=>({z:e.z,f:()=>germ(e,t)})),...pills.filter(p=>p.p).map(p=>({z:p.p.z,f:()=>pill(p)}))]
+  .sort((a,b)=>b.z-a.z).forEach(o=>o.f());
+ for(const b of bits){g.globalAlpha=Math.max(b.life,0);blob(b.x,b.y,b.r,b.r,b.col,2)}
+ g.textAlign='center';g.font='900 28px "Comic Sans MS",system-ui';
+ for(const w of words){g.globalAlpha=Math.max(w.t,0);g.lineWidth=6;g.strokeStyle='#111';g.strokeText(w.s,w.x,w.y);g.fillStyle='#ffe135';g.fillText(w.s,w.x,w.y)}
+ g.globalAlpha=1;
+ for(const [c,w] of [['#111',7],['#fff',3]]){
+  g.strokeStyle=c;g.lineWidth=w;g.beginPath();g.arc(aim.x,aim.y,20,0,TAU);
+  for(const [x,y] of [[1,0],[-1,0],[0,1],[0,-1]]){g.moveTo(aim.x+x*12,aim.y+y*12);g.lineTo(aim.x+x*30,aim.y+y*30)}
+  g.stroke();
+ }
+}
+
+/* ===== Sterowanie ===== */
+let drag=null;
+const local=e=>{const r=cv.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top}};
+const clampAim=(x,y)=>aim={x:Math.max(0,Math.min(W,x)),y:Math.max(0,Math.min(H,y))};
+cv.onpointerdown=e=>{
+ if(drag)return;
+ cv.setPointerCapture(e.pointerId);
+ const p=local(e);drag={id:e.pointerId,...p,moved:0,t:performance.now()};
+ if(e.pointerType==='mouse'){clampAim(p.x,p.y);shoot()}
+};
+cv.onpointermove=e=>{
+ const p=local(e);
+ if(e.pointerType==='mouse'){clampAim(p.x,p.y);return}
+ if(!drag||drag.id!==e.pointerId)return;
+ const dx=p.x-drag.x,dy=p.y-drag.y;          // ruch względny: palec nie zasłania celu
+ clampAim(aim.x+dx*1.5,aim.y+dy*1.5);
+ drag.moved+=Math.hypot(dx,dy);drag.x=p.x;drag.y=p.y;
+};
+cv.onpointerup=cv.onpointercancel=e=>{
+ if(!drag||drag.id!==e.pointerId)return;
+ if(e.type==='pointerup'&&e.pointerType!=='mouse'&&drag.moved<10&&performance.now()-drag.t<300){clampAim(drag.x,drag.y);shoot()}
+ drag=null;
+};
+const fire=$('fire');
+fire.onpointerdown=e=>{fire.setPointerCapture(e.pointerId);holding=true;shoot()};
+fire.onpointerup=fire.onpointercancel=fire.onlostpointercapture=()=>holding=false;
+addEventListener('keydown',e=>{if(e.code==='Space'){e.preventDefault();shoot()}});
+for(const n of ['touchmove','gesturestart','contextmenu','dblclick'])document.addEventListener(n,e=>e.preventDefault(),{passive:false});
+$('play').onclick=$('restart').onclick=start;
+$('mute').onclick=()=>{
+ muted=!muted;$('mute').textContent=muted?'🔇':'🔊';
+ if(master)master.gain.value=muted?0:.5;
+};
+document.addEventListener('visibilitychange',()=>{if(ac)document.hidden?ac.suspend():ac.resume();holding=false});
+
+let last=0;
+function loop(ms){
+ const dt=Math.min((ms-last)/1000,.05);last=ms;
+ if(playing)update(dt);
+ effects(dt);draw(ms/1000);
+ requestAnimationFrame(loop);
+}
+resize();requestAnimationFrame(loop);
+if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
